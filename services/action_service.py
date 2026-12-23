@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Mapping, Optional
 
 import asyncio
 
@@ -15,11 +15,15 @@ except ImportError:
     ClientTimeout = None  # type: ignore[assignment]
     AIOHTTP_AVAILABLE = False
 
-from ..capabilities import require_standard_action
+from .group_receipts import GroupReceipts
+from ..capabilities import STANDARD_ACTIONS, require_standard_action
 
 if TYPE_CHECKING:
     from ..profile import ProfileState
     from ..transport import QQTransportClient
+
+
+ACTION_DISCOVERY_TIMEOUT_SEC = 3.0
 
 
 class QQActionService:
@@ -35,7 +39,62 @@ class QQActionService:
         """
         self._logger = logger
         self._transport = transport
+        self._receipts = GroupReceipts(transport)
         self._profile_state = profile_state
+        self._supported_actions: Optional[FrozenSet[str]] = None
+
+    async def discover_supported_actions(self) -> Optional[FrozenSet[str]]:
+        """读取并记录当前连接公布的动作列表。"""
+        try:
+            response = await asyncio.wait_for(
+                self._transport.call_action("get_supported_actions", {}), timeout=ACTION_DISCOVERY_TIMEOUT_SEC
+            )
+        except TimeoutError:
+            self._logger.info("OneBot 对端未及时响应 get_supported_actions，按当前画像提供动作")
+            return None
+
+        status = response.get("status")
+        retcode = response.get("retcode")
+        if status != "ok" or retcode != 0:
+            detail = response.get("wording") or response.get("message")
+            self._logger.info(f"OneBot 动作发现未成功: status={status!r} retcode={retcode!r} detail={detail!r}")
+            return None
+
+        data = response.get("data")
+        actions = data.get("actions") if isinstance(data, Mapping) else None
+        if not isinstance(actions, list) or any(
+            not isinstance(name, str)
+            or not name
+            or not name.isprintable()
+            or any(character.isspace() for character in name)
+            or "@" in name
+            for name in actions
+        ):
+            self._logger.warning("OneBot 动作发现响应无效: data.actions 必须是有效动作名的数组")
+            return None
+
+        self._supported_actions = frozenset(actions)
+        return self._supported_actions
+
+    def clear_supported_actions(self) -> None:
+        """清除上一条连接公布的动作列表。"""
+        self._receipts.clear()
+        self._supported_actions = None
+
+    async def call_public_action(
+        self, action_name: str, params: Mapping[str, Any], *, require_discovery: bool = False
+    ) -> Dict[str, Any]:
+        """从插件 API 调用动作，按当前连接的名单放行扩展。"""
+        supported_actions = self._supported_actions
+        if supported_actions is None:
+            if require_discovery:
+                raise RuntimeError("OneBot 动作发现接口当前不可用")
+            return await self.call_action(action_name, params)
+        if action_name not in supported_actions:
+            raise NotImplementedError(f"当前 OneBot 客户端未公布动作: {action_name}")
+        if self._profile_state.profile.client_type == "onebot_v11" and action_name not in STANDARD_ACTIONS:
+            return await self._send_action(action_name, dict(params))
+        return await self.call_action(action_name, params)
 
     async def call_action(self, action_name: str, params: Mapping[str, Any]) -> Dict[str, Any]:
         """调用 OneBot 动作并要求返回成功结果。
@@ -61,8 +120,20 @@ class QQActionService:
                 if isinstance(value, bool) or not isinstance(value, (str, int)):
                     raise ValueError(f"{action_name}.{key} 必须是整数 ID")
                 normalized_params[key] = int(value)
+        return await self._send_action(action_name, normalized_params)
+
+    async def _send_action(self, action_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """发送已校验的动作并检查对端响应。"""
+        attempt = None
+        if (
+            self._profile_state.profile.client_type == "snowluma"
+            and action_name in {"send_msg", "send_group_msg"}
+            and params.get("group_id")
+            and params.get("message_type", "group") == "group"
+        ):
+            attempt = self._receipts.track(params)
         try:
-            response = await self._transport.call_action(action_name, normalized_params)
+            response = await self._transport.call_action(action_name, params)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -70,12 +141,33 @@ class QQActionService:
 
         if str(response.get("status") or "").lower() != "ok" or response.get("retcode", 0) != 0:
             error_message = str(response.get("wording") or response.get("message") or "unknown")
-            raise RuntimeError(f"对端动作返回失败: action={action_name} message={error_message}")
-        await self._confirm_group_delivery(action_name, normalized_params, response)
+            failure = f"对端动作返回失败: action={action_name} message={error_message}"
+            if attempt is None or not error_message.startswith("send group message rejected: result=241 err="):
+                raise RuntimeError(failure)
+            try:
+                async with asyncio.timeout(12):
+                    receipt = await self._receipts.find(attempt)
+                    message_id = receipt["message_id"]
+                    confirmed = {"status": "ok", "retcode": 0, "data": {"message_id": message_id}}
+                    await self._confirm_group_delivery(action_name, params, confirmed, receipt=receipt)
+                    if attempt.ambiguous:
+                        raise RuntimeError("同内容请求重复或连接已切换")
+            except Exception as exc:
+                raise RuntimeError(
+                    f"{failure} 群消息投递未确认: {type(exc).__name__}: {exc}；不应自动重发"
+                ) from exc
+            self._logger.info(f"SnowLuma result=241 已核实群消息送达: group={attempt.group_id} message_id={message_id}")
+            return confirmed
+        await self._confirm_group_delivery(action_name, params, response)
         return response
 
     async def _confirm_group_delivery(
-        self, action_name: str, params: Mapping[str, Any], response: Mapping[str, Any]
+        self,
+        action_name: str,
+        params: Mapping[str, Any],
+        response: Mapping[str, Any],
+        *,
+        receipt: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """SnowLuma 群消息必须取得真实群序号，不能将本地合成记录算作发送成功。"""
 
@@ -117,6 +209,9 @@ class QQActionService:
             or isinstance(sequence, bool)
             or not isinstance(sequence, int)
             or sequence <= 0
+            or (receipt is not None and (
+                sequence != receipt["message_seq"] or str(detail.get("user_id")) != str(receipt["user_id"])
+            ))
         ):
             raise RuntimeError(
                 f"群消息投递未确认: action={action_name} message_id={message_id} "

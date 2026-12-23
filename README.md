@@ -44,6 +44,10 @@
 
 ## 群消息发送确认
 
+SnowLuma 群聊发送返回 `result=241` 时，适配器最多用 12 秒查询群历史，无需开启自身消息上报。
+仅对文本、回复、@ 和 QQ 表情组成的消息核对账号、群号、时间和完整内容，再用 `get_msg` 核实消息 ID 和群序号。
+同群 30 秒内重复发送相同内容、匹配不唯一或查询失败时，保留错误，不自动重发。
+
 连接 SnowLuma 时，群消息及合并转发在动作返回后还会查询对应消息，
 只有消息 ID、目标群和正数群消息序号均匹配，才向 MaiBot 报告发送成功。
 本地合成记录（序号为 0）、仅受理的异步动作或查询失败会报告失败；
@@ -92,6 +96,16 @@ data = await self.ctx.api.call(
 
 `await self.ctx.api.list()` 可查看已注册的两组名称。前缀不会切换客户端类型；
 实际能力仍取决于当前连接的客户端，两个前缀下的 QZone API 均仅支持 SnowLuma。
+
+### 动作发现
+
+`client.client_type = "auto"` 时，登录后会查询 `get_supported_actions`。支持发现的客户端应返回
+`{"status":"ok","retcode":0,"data":{"actions":["get_custom_data"]},"echo":"请求的 echo"}`，
+其中 `actions` 是当前连接完整的动作名单。客户端未提供动作发现时，通用调用按当前画像运行。
+
+`ctx.api.list()` 会列出这条连接注册的 `adapter.onebot.raw.<动作名>`。调用时通过 `params` 传递协议端需要的参数，
+例如 `await self.ctx.api.call("adapter.onebot.raw.get_custom_data", params={"key": "value"})`。
+已有的 `adapter.onebot.action.call` 和 `call_data` 也可以调用名单里的动作。断线后动态 API 下线，重连后重新注册。
 
 ## 能力差异参考
 

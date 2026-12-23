@@ -261,7 +261,9 @@ class QQApiSupportMixin:
         Returns:
             Dict[str, Any]: 对端返回的原始响应字典。
         """
-        return await self._call_napcat_action(action_name, params)
+        normalized_action_name = self._normalize_non_empty_string(action_name, "action_name")
+        normalized_params = self._normalize_params(params)
+        return await self._require_action_service().call_public_action(normalized_action_name, normalized_params)
 
     @API(
         "adapter.napcat.action.call_data", description="调用任意 OneBot 动作并返回 data 字段", version="1", public=True
@@ -280,4 +282,5 @@ class QQApiSupportMixin:
         Returns:
             Any: 对端响应中的 ``data`` 字段。
         """
-        return await self._call_napcat_action_data(action_name, params)
+        response = await self.api_call_action(action_name, params)
+        return response.get("data")

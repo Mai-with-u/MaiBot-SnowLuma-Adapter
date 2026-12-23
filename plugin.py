@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple, cast
 
 import asyncio
@@ -39,6 +40,7 @@ from .profile import (
 from .qq_face_map import QQ_FACE_DESCRIPTIONS
 from .runtime import QQEventRouter, QQRuntimeBuilder, QQRuntimeBundle
 from .services import QQActionService, QQQueryService
+from .types import QQActionParamsInput, QQActionResponse
 
 
 def _matches_scoped_identifier(allowed_values: List[str], current_value: str) -> bool:
@@ -222,19 +224,60 @@ class SnowLumaAdapterPlugin(
             self._status_badges_reported = bool(badges)
 
     async def _handle_transport_connected(self) -> None:
-        """完成客户端画像探测后同步工具能力。"""
+        """完成客户端初始化后同步工具和对端公布的动作。"""
         if self._event_router is None:
             raise RuntimeError("事件路由器尚未初始化")
         await self._event_router.bootstrap_adapter_runtime_state()
         await self._sync_tool_components_state()
+        await self._clear_discovered_action_apis()
+        runtime = self._require_runtime_bundle()
+        if self._load_settings().client.client_type == "auto" and runtime.runtime_state.account_id is not None:
+            await self._register_discovered_action_apis(runtime.action_service)
 
     async def _handle_transport_disconnected(self) -> None:
-        await self._stop_identity_mode_watch()
         try:
-            if self._event_router is not None:
-                await self._event_router.handle_transport_disconnected()
+            await self._clear_discovered_action_apis()
         finally:
-            await self._publish_identity_only_status()
+            await self._stop_identity_mode_watch()
+            try:
+                if self._event_router is not None:
+                    await self._event_router.handle_transport_disconnected()
+            finally:
+                await self._publish_identity_only_status()
+
+    async def _register_discovered_action_apis(self, action_service: QQActionService) -> None:
+        """为对端公布的动作注册可供其他插件调用的 API。"""
+        actions = await action_service.discover_supported_actions()
+        if not actions:
+            return
+        for action_name in sorted(actions):
+            self.register_dynamic_api(
+                f"adapter.onebot.raw.{action_name}",
+                handler=partial(self._call_discovered_action, action_name),
+                description=f"调用当前 OneBot 客户端的 {action_name} 动作，参数通过 params 传递",
+                public=True,
+            )
+        if not await self.sync_dynamic_apis():
+            raise RuntimeError("Host 未接受 OneBot 动态动作 API")
+        self.ctx.logger.info(f"已注册 {len(actions)} 个 OneBot 动作 API")
+
+    async def _call_discovered_action(
+        self, action_name: str, /, params: QQActionParamsInput = None
+    ) -> QQActionResponse:
+        """调用动态 API 对应的动作。"""
+        return await self._require_action_service().call_public_action(
+            action_name, self._normalize_params(params), require_discovery=True
+        )
+
+    async def _clear_discovered_action_apis(self) -> None:
+        """清除动作名单，并将这条连接注册的 API 下线。"""
+        if self._action_service is not None:
+            self._action_service.clear_supported_actions()
+        if not self.get_dynamic_api_components():
+            return
+        if not await self.ctx.api.replace_dynamic_apis([], offline_reason="OneBot 连接已断开"):
+            raise RuntimeError("Host 未下线 OneBot 动态动作 API")
+        self.clear_dynamic_apis()
 
     async def on_load(self) -> None:
         """在插件加载时根据配置决定是否启动连接。"""
@@ -1242,6 +1285,7 @@ class SnowLumaAdapterPlugin(
             return
 
         await runtime_bundle.transport.stop()
+        await self._clear_discovered_action_apis()
         if self._event_router is not None:
             self._event_router.reset_caches()
         await self._publish_identity_only_status()
