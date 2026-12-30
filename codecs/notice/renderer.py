@@ -94,10 +94,14 @@ class QQNoticeTextRenderer:
 
         user_id = str(payload.get("user_id") or "").strip()
         target_id = str(payload.get("target_id") or "").strip()
-        if self_id and user_id == self_id:
+        # NapCat 私聊 poke：user_id 是私聊对端，sender_id 才是真正的发起者；
+        # 群聊 poke 一般不带 sender_id，user_id 仍是发起者。
+        sender_id = str(payload.get("sender_id") or "").strip()
+        actor_id = sender_id or user_id
+        if self_id and actor_id == self_id:
             return ""
 
-        user_name = await resolve_display_name(group_id, user_id, "QQ用户")
+        user_name = await resolve_display_name(group_id, actor_id, "QQ用户")
         target_name = await resolve_display_name(group_id, target_id, "麦麦")
 
         first_text = "戳了戳"
